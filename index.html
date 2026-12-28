@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#2c3e50">
+  <title>Smart POS &amp; Barcode Billing System</title>
+  <script src="https://unpkg.com/html5-qrcode"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 15px; background: #f4f7f6; color: #333; }
+    .container { max-width: 1050px; margin: auto; display: grid; grid-template-columns: 1fr 1.4fr; gap: 20px; }
+    .card { background: #fff; padding: 18px; border-radius: 8px; box-shadow: 0 2px 6px rgba(0,0,0,.1); margin-bottom: 15px; }
+    h2, h3 { margin-top: 0; color: #2c3e50; }
+    table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 14px; }
+    th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
+    th { background: #2c3e50; color: white; }
+    .low-stock { background: #ffdddd; color: #a94442; font-weight: bold; }
+    .badge { background: #e74c3c; color: white; padding: 2px 5px; border-radius: 4px; font-size: 10px; }
+    button { background: #27ae60; color: white; border: 0; padding: 10px 14px; border-radius: 5px; cursor: pointer; font-size: 14px; margin-top: 8px; }
+    button:hover { background: #219150; }
+    .btn-blue { background: #2980b9; }
+    .btn-orange { background: #e67e22; }
+    .mode-banner { padding: 10px; border-radius: 5px; font-weight: bold; text-align: center; margin-bottom: 10px; }
+    .mode-bill { background: #d4edda; color: #155724; }
+    .mode-add { background: #fff3cd; color: #856404; }
+    .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
+    input, select { padding: 8px; border: 1px solid #ccc; border-radius: 4px; width: 100%; box-sizing: border-box; }
+    .totals { margin-top: 15px; text-align: right; line-height: 1.6; }
+    #reader { width: 100%; border-radius: 6px; overflow: hidden; }
+    .table-wrap { overflow-x: auto; }
+    @media (max-width: 768px) { .container { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+<div class="container">
+  <div>
+    <div class="card">
+      <h2>1. Barcode Scanner</h2>
+      <div id="modeBanner" class="mode-banner mode-bill">Mode: Scanning to Customer Bill</div>
+      <div id="reader"></div>
+      <button id="modeButton" class="btn-orange" style="width:100%" onclick="toggleScanMode()">Switch Mode (Bill / Register New Item)</button>
+    </div>
+    <div class="card">
+      <h3>Register New Product</h3>
+      <p style="font-size:12px;color:#666;margin-top:-5px">Switch scanner mode above and scan a barcode to fill the code automatically.</p>
+      <div class="form-grid">
+        <input type="text" id="newCode" placeholder="Scanned Barcode" readonly style="background:#eee">
+        <input type="text" id="newName" placeholder="Product Name" maxlength="100">
+        <input type="number" id="newPrice" placeholder="Price (₹)" min="0" step="0.01">
+        <select id="newGst"><option value="5">GST 5%</option><option value="12">GST 12%</option><option value="18" selected>GST 18%</option><option value="28">GST 28%</option></select>
+        <input type="number" id="newStock" placeholder="Initial Stock Qty" value="10" min="0" step="1">
+        <button class="btn-blue" style="margin-top:0" onclick="saveNewProduct()">Save Product</button>
+      </div>
+    </div>
+  </div>
+  <div>
+    <div class="card">
+      <h2>2. Customer Invoice</h2>
+      <div class="table-wrap"><table id="billTable"><thead><tr><th>Item</th><th>Qty</th><th>Price (₹)</th><th>GST</th><th>Total (₹)</th></tr></thead><tbody></tbody></table></div>
+      <div class="totals">
+        <div>Subtotal: ₹<span id="subtotal">0.00</span></div>
+        <div>CGST: ₹<span id="cgst">0.00</span> | SGST: ₹<span id="sgst">0.00</span></div>
+        <div style="color:green">Smart Discount (5% over ₹1000): -₹<span id="discount">0.00</span></div>
+        <h3>Grand Total: ₹<span id="grandTotal">0.00</span></h3>
+      </div>
+      <button onclick="checkoutAndPDF()">Complete Sale &amp; Download PDF</button>
+      <button class="btn-blue" onclick="clearBill()">Clear Bill</button>
+    </div>
+    <div class="card">
+      <h3>Live Inventory</h3>
+      <div class="table-wrap"><table id="inventoryTable"><thead><tr><th>Barcode</th><th>Item</th><th>Price</th><th>Stock</th><th>Add</th></tr></thead><tbody></tbody></table></div>
+    </div>
+  </div>
+</div>
+<script>
+  const defaultProducts = [
+    { code: "101", name: "Wireless Mouse", price: 600, gst: 18, stock: 12 },
+    { code: "102", name: "Mechanical Keyboard", price: 1500, gst: 18, stock: 4 },
+    { code: "103", name: "Notebook Pack", price: 200, gst: 12, stock: 25 }
+  ];
+  function loadProducts() {
+    try {
+      const saved = JSON.parse(localStorage.getItem("smartPosProducts"));
+      return Array.isArray(saved) ? saved : defaultProducts.map(product => ({ ...product }));
+    } catch (error) {
+      console.error("Could not load saved products", error);
+      return defaultProducts.map(product => ({ ...product }));
+    }
+  }
+  let products = loadProducts();
+  let cart = [];
+  let scanMode = "BILL";
+  let lastScanTime = 0;
+
+  function saveToStorage() {
+    try {
+      localStorage.setItem("smartPosProducts", JSON.stringify(products));
+    } catch (error) {
+      console.error("Could not save products", error);
+      alert("Could not save inventory in this browser. Check storage settings and try again.");
+    }
+  }
+
+  function toggleScanMode() {
+    scanMode = scanMode === "BILL" ? "REGISTER" : "BILL";
+    const banner = document.getElementById("modeBanner");
+    banner.textContent = scanMode === "BILL" ? "Mode: Scanning to Customer Bill" : "Mode: Scanning to Register New Item";
+    banner.className = "mode-banner " + (scanMode === "BILL" ? "mode-bill" : "mode-add");
+  }
+
+  function saveNewProduct() {
+    const code = document.getElementById("newCode").value.trim();
+    const name = document.getElementById("newName").value.trim();
+    const price = Number(document.getElementById("newPrice").value);
+    const gst = Number(document.getElementById("newGst").value);
+    const stock = Number(document.getElementById("newStock").value);
+    if (!code || !name || !Number.isFinite(price) || price < 0 || !Number.isInteger(stock) || stock < 0) {
+      alert("Scan a barcode and enter a product name, non-negative price, and whole-number stock quantity.");
+      return;
+    }
+    const existingIndex = products.findIndex(product => product.code === code);
+    const product = { code, name, price, gst, stock };
+    if (existingIndex >= 0) products[existingIndex] = product;
+    else products.push(product);
+    saveToStorage();
+    renderInventory();
+    document.getElementById("newCode").value = "";
+    document.getElementById("newName").value = "";
+    document.getElementById("newPrice").value = "";
+    if (scanMode === "REGISTER") toggleScanMode();
+    alert("Product saved. Scan it again to add it to a bill.");
+  }
+
+  function renderInventory() {
+    const tbody = document.querySelector("#inventoryTable tbody");
+    tbody.replaceChildren();
+    products.forEach(product => {
+      const row = document.createElement("tr");
+      if (product.stock < 5) row.className = "low-stock";
+      const codeCell = document.createElement("td");
+      codeCell.textContent = product.code;
+      const nameCell = document.createElement("td");
+      nameCell.textContent = product.name + (product.stock < 5 ? " (Low stock)" : "");
+      const priceCell = document.createElement("td");
+      priceCell.textContent = "₹" + Number(product.price).toFixed(2);
+      const stockCell = document.createElement("td");
+      stockCell.textContent = product.stock;
+      const actionCell = document.createElement("td");
+      const addButton = document.createElement("button");
+      addButton.textContent = "+ Add";
+      addButton.style.cssText = "padding:4px 8px;margin:0";
+      addButton.addEventListener("click", () => addToCart(product.code));
+      actionCell.append(addButton);
+      row.append(codeCell, nameCell, priceCell, stockCell, actionCell);
+      tbody.append(row);
+    });
+  }
+
+  function addToCart(code) {
+    const product = products.find(item => item.code === String(code).trim());
+    if (!product) {
+      alert("Barcode [" + code + "] not found. Switch scanner mode to register it first.");
+      return;
+    }
+    const existing = cart.find(item => item.code === product.code);
+    if (product.stock <= 0) return alert("Out of stock!");
+    if (existing) {
+      if (existing.qty < product.stock) existing.qty++;
+      else return alert("Maximum available stock reached!");
+    } else {
+      cart.push({ ...product, qty: 1 });
+    }
+    renderBill();
+  }
+
+  function renderBill() {
+    const tbody = document.querySelector("#billTable tbody");
+    tbody.replaceChildren();
+    let subtotal = 0;
+    let totalGst = 0;
+    cart.forEach(item => {
+      const base = item.price * item.qty;
+      const gstAmount = base * item.gst / 100;
+      subtotal += base;
+      totalGst += gstAmount;
+      const row = document.createElement("tr");
+      [item.name, item.qty, item.price.toFixed(2), item.gst + "%", (base + gstAmount).toFixed(2)].forEach(value => {
+        const cell = document.createElement("td");
+        cell.textContent = value;
+        row.append(cell);
+      });
+      tbody.append(row);
+    });
+    const discount = subtotal > 1000 ? subtotal * 0.05 : 0;
+    document.getElementById("subtotal").textContent = subtotal.toFixed(2);
+    document.getElementById("cgst").textContent = (totalGst / 2).toFixed(2);
+    document.getElementById("sgst").textContent = (totalGst / 2).toFixed(2);
+    document.getElementById("discount").textContent = discount.toFixed(2);
+    document.getElementById("grandTotal").textContent = (subtotal + totalGst - discount).toFixed(2);
+  }
+
+  function checkoutAndPDF() {
+    if (cart.length === 0) return alert("Bill is empty!");
+    if (!window.jspdf || !window.jspdf.jsPDF) return alert("PDF library did not load. Check your internet connection and try again.");
+    const { jsPDF } = window.jspdf;
+    const doc = new jsPDF();
+    doc.setFontSize(16);
+    doc.text("SMART RETAIL STORE - GST INVOICE", 14, 20);
+    doc.setFontSize(10);
+    doc.text("Date: " + new Date().toLocaleString(), 14, 27);
+    const rows = cart.map(item => [item.name, String(item.qty), "Rs. " + item.price.toFixed(2), item.gst + "%", "Rs. " + (item.price * item.qty * (1 + item.gst / 100)).toFixed(2)]);
+    const columns = [14, 100, 120, 150, 175];
+    ["Item", "Qty", "Price", "GST", "Total"].forEach((label, index) => doc.text(label, columns[index], 38));
+    let y = 46;
+    rows.forEach(row => {
+      if (y > 275) {
+        doc.addPage();
+        y = 20;
+      }
+      row.forEach((value, index) => doc.text(String(value).slice(0, 40), columns[index], y));
+      y += 8;
+    });
+    y += 4;
+    if (y > 250) {
+      doc.addPage();
+      y = 20;
+    }
+    doc.text("Subtotal: Rs. " + document.getElementById("subtotal").textContent, 14, y);
+    doc.text("CGST: Rs. " + document.getElementById("cgst").textContent, 14, y + 7);
+    doc.text("SGST: Rs. " + document.getElementById("sgst").textContent, 14, y + 14);
+    doc.text("Discount: Rs. " + document.getElementById("discount").textContent, 14, y + 21);
+    doc.text("Grand Total: Rs. " + document.getElementById("grandTotal").textContent, 14, y + 30);
+    doc.save("smart-pos-invoice.pdf");
+    cart.forEach(cartItem => {
+      const product = products.find(item => item.code === cartItem.code);
+      if (product) product.stock -= cartItem.qty;
+    });
+    saveToStorage();
+    cart = [];
+    renderBill();
+    renderInventory();
+  }
+
+  function clearBill() {
+    cart = [];
+    renderBill();
+  }
+
+  function onScanSuccess(decodedText) {
+    const now = Date.now();
+    if (now - lastScanTime < 1200) return;
+    lastScanTime = now;
+    if (scanMode === "REGISTER") document.getElementById("newCode").value = decodedText.trim();
+    else addToCart(decodedText);
+  }
+
+  renderInventory();
+  renderBill();
+  if (typeof Html5QrcodeScanner !== "undefined") {
+    const scanner = new Html5QrcodeScanner("reader", { fps: 10, qrbox: { width: 250, height: 150 } });
+    scanner.render(onScanSuccess, () => {});
+  } else {
+    document.getElementById("reader").textContent = "Barcode scanner library did not load. Refresh after checking your internet connection.";
+  }
+</script>
+</body>
+</html>
